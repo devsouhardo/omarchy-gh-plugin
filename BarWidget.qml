@@ -51,6 +51,16 @@ BarWidget {
     close()
   }
 
+  // Hide right away; gh-pulse remembers it and marks GitHub notifications read.
+  function markRead(items) {
+    var keys = items.map(function(a) { return String(a.key || "") }).filter(function(k) { return k !== "" })
+    if (!snapshot || keys.length === 0) return
+    Util.execArgv([pluginDir + "gh-pulse", "read"].concat(keys))
+    var s = Object.assign({}, snapshot)
+    s.attention = snapshot.attention.filter(function(a) { return keys.indexOf(a.key) < 0 })
+    snapshot = s
+  }
+
   function cyclePoll() {
     var next = pollChoices[(pollChoices.indexOf(poll) + 1) % pollChoices.length]
     pollOverride = next
@@ -99,13 +109,14 @@ BarWidget {
     if (r.comments > 0) out.push(["comment", strings.tn("status.comments", r.comments).arg(r.comments)])
     if (out.length < 2 && r.prs > 0) out.push(["quiet", strings.tn("status.prs", r.prs).arg(r.prs)])
     if (out.length < 2 && r.issues > 0) out.push(["quiet", strings.tn("status.issues", r.issues).arg(r.issues)])
-    if (out.length === 0) out.push(["quiet", strings.t("status.quiet")])
+    if (out.length === 0) out.push(["quiet", ""])
     return out.slice(0, 2)
   }
 
   function breakdown() {
     var order = ["review", "ci", "changes", "mention", "comment"], n = {}, parts = []
-    attention.forEach(function(a) { n[a.kind] = (n[a.kind] || 0) + 1 })
+    var items = urgent.length ? urgent : attention
+    items.forEach(function(a) { n[a.kind] = (n[a.kind] || 0) + 1 })
     order.forEach(function(k) { if (n[k]) parts.push(strings.tn("count." + k, n[k]).arg(n[k])) })
     return parts.join(" · ")
   }
@@ -248,7 +259,7 @@ BarWidget {
   }
 
   // A stat tile: caption, number, a small chart (its children), note.
-  component Tile: Rectangle {
+  component Tile: Item {
     id: tile
     property string caption: ""
     property int value: 0
@@ -256,28 +267,30 @@ BarWidget {
     property bool highlight: false
     default property alias chart: chartSlot.data
     width: tiles.tileWidth
-    height: tileCol.implicitHeight + Style.space(20)
-    radius: Style.space(10)
-    color: Util.alpha(Commons.Color.popups.text, 0.05)
-    border.width: highlight ? 1 : 0
-    border.color: Util.alpha(Commons.Color.accent, 0.35)
+    height: tileCol.implicitHeight
+    Rectangle {
+      visible: !tile.highlight
+      x: -tiles.spacing / 2
+      width: 1
+      height: parent.height
+      color: Util.alpha(Commons.Color.popups.text, 0.1)
+    }
     Column {
       id: tileCol
-      x: Style.space(12); y: Style.space(10)
-      width: parent.width - Style.space(24)
+      width: parent.width
       spacing: Style.space(4)
-      Label { width: parent.width; text: tile.caption; color: Util.alpha(Commons.Color.popups.text, 0.5); font.pixelSize: Style.font.caption }
+      Label { width: parent.width; text: tile.caption; color: Util.alpha(Commons.Color.popups.text, 0.65); font.pixelSize: Style.font.caption }
       Label {
         width: parent.width
         text: Commons.I18n.formatNumber(tile.value)
         color: tile.highlight ? Commons.Color.accent : Commons.Color.popups.text
-        font.pixelSize: tile.highlight ? Style.font.display : Style.font.title
+        font.pixelSize: Style.font.display
         font.bold: true
         height: Style.font.display * 1.25
         verticalAlignment: Text.AlignBottom
       }
-      Item { id: chartSlot; width: parent.width; height: Style.space(44) }
-      Label { width: parent.width; text: tile.note; color: Util.alpha(Commons.Color.popups.text, 0.45); font.pixelSize: Style.font.caption }
+      Item { id: chartSlot; width: parent.width; height: Style.space(22) }
+      Label { width: parent.width; text: tile.note; color: Util.alpha(Commons.Color.popups.text, 0.65); font.pixelSize: Style.font.caption }
     }
   }
 
@@ -307,8 +320,16 @@ BarWidget {
     bar: root.bar
     owner: root
     open: root.popupOpen
-    contentWidth: popup.fittedContentWidth(Style.space(560))
+    contentWidth: popup.fittedContentWidth(Style.space(390))
     contentHeight: popup.fittedContentHeight(card.implicitHeight)
+
+    // Keep desktop text from showing through the compact rows.
+    Rectangle {
+      anchors.fill: parent
+      anchors.margins: -popup.padding
+      radius: Style.cornerRadius
+      color: Util.alpha(Commons.Color.popups.background, 1)
+    }
 
     // Scrolls only when the card is taller than the screen (expanded list).
     Flickable {
@@ -323,11 +344,24 @@ BarWidget {
       width: parent.width
       spacing: Style.space(12)
 
+      Item {
+        width: parent.width
+        height: heading.implicitHeight
+        Label { id: heading; text: "\u{F02A4}  GitHub Pulse"; font.bold: true }
+        Label {
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          text: new Date(root.now * 1000).toLocaleDateString(Qt.locale(Commons.I18n.formatLocale), "ddd, MMM d")
+          color: Util.alpha(Commons.Color.popups.text, 0.65)
+          font.pixelSize: Style.font.caption
+        }
+      }
+
       // Today / this week / this month
       Row {
         id: tiles
         width: parent.width
-        spacing: Style.space(8)
+        spacing: Style.space(20)
         visible: !!root.cal
         readonly property real tileWidth: (width - spacing * 2) / 3
 
@@ -362,7 +396,7 @@ BarWidget {
                 spacing: Style.space(2)
                 Item {
                   width: parent.width
-                  height: Style.space(26)
+                  height: Style.space(22)
                   Rectangle {
                     anchors.bottom: parent.bottom
                     width: parent.width
@@ -422,16 +456,25 @@ BarWidget {
         }
       }
 
-      // Streak line (also carries loading / error before the first fetch)
-      Label {
+      Item {
         width: parent.width
-        text: root.cal ? strings.t("streak").arg(Commons.I18n.formatNumber(root.cal.streak)).arg(Commons.I18n.formatNumber(root.cal.best))
-          : (root.error ? root.error : strings.t("loading"))
-        color: root.error && !root.cal ? Commons.Color.urgent : Util.alpha(Commons.Color.popups.text, 0.5)
-        font.pixelSize: Style.font.caption
+        height: streak.implicitHeight
+        Label {
+          id: streak
+          width: parent.width - best.width
+          text: root.cal ? "↗ " + strings.t("streak").arg(Commons.I18n.formatNumber(root.cal.streak))
+            : (root.error ? root.error : strings.t("loading"))
+          color: root.error && !root.cal ? Commons.Color.urgent : Util.alpha(Commons.Color.popups.text, 0.7)
+          font.pixelSize: Style.font.caption
+        }
+        Label {
+          id: best
+          anchors.right: parent.right
+          text: root.cal ? strings.tn("best", root.cal.best).arg(Commons.I18n.formatNumber(root.cal.best)) : ""
+          color: Util.alpha(Commons.Color.popups.text, 0.65)
+          font.pixelSize: Style.font.caption
+        }
       }
-
-      Divider { visible: !!root.snapshot }
 
       // Needs you: one calm line, expands in place
       Column {
@@ -458,13 +501,20 @@ BarWidget {
           }
           Label {
             anchors.right: parent.right
-            anchors.rightMargin: Style.space(10)
+            anchors.rightMargin: Style.space(28)
             anchors.verticalCenter: parent.verticalCenter
             width: Math.min(implicitWidth, parent.width - attnRow.implicitWidth - Style.space(40))
-            text: root.breakdown() + (root.attentionOpen ? "  \u{F0140}" : "  \u{F0142}")
+            text: root.breakdown()
             color: Util.alpha(Commons.Color.popups.text, 0.5)
             font.pixelSize: Style.font.caption
             horizontalAlignment: Text.AlignRight
+          }
+          Label {
+            anchors.right: parent.right
+            anchors.rightMargin: Style.space(10)
+            anchors.verticalCenter: parent.verticalCenter
+            text: root.attentionOpen ? "\u{F0140}" : "\u{F0142}"
+            font.pixelSize: Style.font.caption
           }
           MouseArea { id: attnMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.attentionOpen = !root.attentionOpen }
         }
@@ -486,20 +536,29 @@ BarWidget {
               Label { text: root.kindGlyph(item.modelData.kind); color: root.kindColor(item.modelData.kind); anchors.verticalCenter: parent.verticalCenter }
               Label {
                 anchors.verticalCenter: parent.verticalCenter
-                width: item.width - Style.space(130)
+                width: Math.max(0, item.width - itemActions.width - Style.space(44))
                 text: root.shortRepo(item.modelData.repo) + (item.modelData.number ? " #" + item.modelData.number : "") + "  " + item.modelData.title
                 font.pixelSize: Style.font.bodySmall
               }
             }
             Row {
+              id: itemActions
               anchors.right: parent.right
               anchors.rightMargin: Style.space(8)
               anchors.verticalCenter: parent.verticalCenter
               spacing: Style.space(6)
-              Chip { id: itemT3; visible: itemMouse.containsMouse || itemT3.hovered; label: "T3"; anchors.verticalCenter: parent.verticalCenter; onClicked: root.openInT3(item.modelData.repo) }
+              Chip { id: itemRead; label: strings.t("action.read"); anchors.verticalCenter: parent.verticalCenter; onClicked: root.markRead([item.modelData]) }
+              Chip { id: itemT3; visible: itemMouse.containsMouse || itemRead.hovered || itemT3.hovered; label: "T3"; anchors.verticalCenter: parent.verticalCenter; onClicked: root.openInT3(item.modelData.repo) }
               Label { text: root.ago(item.modelData.time); color: Util.alpha(Commons.Color.popups.text, 0.4); font.pixelSize: Style.font.caption; anchors.verticalCenter: parent.verticalCenter }
             }
           }
+        }
+
+        Chip {
+          visible: root.attentionOpen
+          x: Style.space(8)
+          label: "\u{F012C} " + strings.t("action.readAll")
+          onClicked: root.markRead(root.attention)
         }
 
         Label {
@@ -520,7 +579,7 @@ BarWidget {
 
         Label {
           text: strings.t("repos.title")
-          color: Util.alpha(Commons.Color.popups.text, 0.45)
+          color: Util.alpha(Commons.Color.popups.text, 0.6)
           font.pixelSize: Style.font.caption
           font.capitalization: Font.AllUppercase
           font.letterSpacing: 0.8
@@ -535,7 +594,7 @@ BarWidget {
             readonly property var status: root.repoStatus(modelData)
             readonly property bool hot: rowMouse.containsMouse || openChip.hovered || t3Chip.hovered
             width: card.width
-            height: repoCol.implicitHeight + Style.space(12)
+            height: Style.space(34)
             radius: Style.space(8)
             color: hot ? Util.alpha(Commons.Color.popups.text, 0.06) : "transparent"
             Behavior on color { ColorAnimation { duration: Style.duration(120) } }
@@ -548,31 +607,25 @@ BarWidget {
               width: Style.space(7); height: width; radius: width / 2
               color: repoRow.status[0][0] === "quiet" ? Util.alpha(Commons.Color.popups.text, 0.2) : root.kindColor(repoRow.status[0][0])
             }
-            Column {
-              id: repoCol
+            Label {
               x: Style.space(24)
               anchors.verticalCenter: parent.verticalCenter
-              width: parent.width - x - actions.width - Style.space(16)
-              spacing: Style.space(1)
-              Label {
-                width: parent.width
-                text: repoRow.modelData.name
-                color: Commons.Color.popups.text
-              }
-              Row {
-                spacing: Style.space(6)
-                Repeater {
-                  model: repoRow.status
-                  Label {
-                    required property var modelData
-                    required property int index
-                    text: (index > 0 ? "· " : "") + modelData[1]
-                    color: root.kindColor(modelData[0])
-                    font.pixelSize: Style.font.caption
-                  }
-                }
-              }
+              width: Math.max(0, summary.x - x - Style.space(8))
+              text: repoRow.hot ? repoRow.modelData.name : repoRow.modelData.name.split("/").pop()
+              font.pixelSize: Style.font.bodySmall
             }
+            Label {
+              id: summary
+              anchors.right: actions.left
+              anchors.rightMargin: Style.space(8)
+              anchors.verticalCenter: parent.verticalCenter
+              width: repoRow.hot ? 0 : Math.min(implicitWidth, parent.width * 0.42)
+              visible: !repoRow.hot
+              text: repoRow.status.map(function(pair) { return pair[1] }).join(" · ")
+              color: root.kindColor(repoRow.status[0][0])
+              font.pixelSize: Style.font.caption
+            }
+            Divider { anchors.bottom: parent.bottom }
             Row {
               id: actions
               anchors.right: parent.right
