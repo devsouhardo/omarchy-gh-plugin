@@ -32,6 +32,12 @@ assert (s["week"], s["month"], s["lastMonth"], s["lastMonthStart"]) == (3, 12, 5
 assert s["weekDays"][0]["date"] == "2027-01-03" and s["weekDays"][1]["count"] is None
 assert g.stats({}, today)["avg30"] == 0
 
+# Read marks: hidden until the item changes again; keys are validated.
+items = [{"key": "n:5", "time": 100}, {"key": "review:o/r#1", "time": 100}, {"key": "ci:o/r#2", "time": 300}]
+assert [a["key"] for a in g.unread_only(items, {"n:5": 100, "ci:o/r#2": 200})] == ["review:o/r#1", "ci:o/r#2"]
+assert g.KEY_RE.match("n:123") and g.KEY_RE.match("changes:a-b/c.d#9")
+assert not g.KEY_RE.match("n:1;rm") and not g.KEY_RE.match("review:../x#1") and not g.KEY_RE.match("n:../../user")
+
 # Untrusted strings: only github.com links, only owner/repo names, bounded text.
 assert g.safe_url("https://github.com/a/b/pull/1") == "https://github.com/a/b/pull/1"
 assert g.safe_url("javascript:alert(1)") == "" and g.safe_url("https://evil.example/x") == ""

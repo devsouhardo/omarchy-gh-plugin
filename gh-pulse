@@ -3,6 +3,7 @@
 
   gh-pulse fetch             print one JSON snapshot (contributions, repos, attention)
   gh-pulse open-t3 OWNER/REPO  open the local clone in T3 Code, cloning it first if needed
+  gh-pulse read KEY...       mark attention items read (GitHub notifications are marked read there too)
 
 All GitHub access goes through the `gh` CLI, so it uses the user's existing login.
 """
@@ -18,6 +19,8 @@ REPO_RE = re.compile(r"^(?!\.{1,2}/)[A-Za-z0-9_.-]{1,100}/(?!\.{1,2}$)[A-Za-z0-9
 GH_URL = "https://github.com/"
 CLONE_ROOTS = ["~/Work", "~/orca", "~/Projects", "~/code", "~/src", "~/dev"]
 SKIP_EVENTS = {"WatchEvent", "ForkEvent", "PublicEvent", "MemberEvent"}
+READ_FILE = os.path.expanduser("~/.cache/gh-pulse/read.json")
+KEY_RE = re.compile(r"^(n:\d{1,20}|(review|ci|changes):" + REPO_RE.pattern[1:-1] + r"#\d{1,10})$")
 PRIORITY = {"review": 0, "ci": 1, "changes": 2, "mention": 3, "comment": 4}
 
 
@@ -156,7 +159,7 @@ def fetch():
     def item(kind, node, ts=None):
         repo = safe_repo((node.get("repository") or {}).get("nameWithOwner"))
         if repo:
-            attention.append({"kind": kind, "repo": repo, "number": int(node.get("number") or 0),
+            attention.append({"key": f"{kind}:{repo}#{int(node.get('number') or 0)}", "kind": kind, "repo": repo, "number": int(node.get("number") or 0),
                               "title": clean(node.get("title")), "url": safe_url(node.get("url")),
                               "time": ts if ts is not None else stamp(node.get("updatedAt"))})
 
@@ -180,9 +183,10 @@ def fetch():
         if not repo:
             continue
         unread[repo] = unread.get(repo, 0) + 1
-        attention.append({"kind": "mention" if "mention" in reason else "comment", "repo": repo,
+        attention.append({"key": "n:" + str(int(n.get("id") or 0)), "kind": "mention" if "mention" in reason else "comment", "repo": repo,
                           "number": num, "title": clean((n.get("subject") or {}).get("title")),
                           "url": url, "time": stamp(n.get("updated_at"))})
+    attention = unread_only(attention, load_read())
     attention.sort(key=lambda a: (PRIORITY[a["kind"]], -a["time"]))
     attention = attention[:30]
 
@@ -209,6 +213,34 @@ def fetch():
 
     return {"ok": True, "login": login, "fetchedAt": int(dt.datetime.now().timestamp()),
             "calendar": stats(days, today), "repos": repos, "attention": attention}
+
+
+def load_read():
+    try:
+        with open(READ_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return {k: int(v) for k, v in d.items() if KEY_RE.match(k)} if isinstance(d, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def unread_only(attention, read):
+    """Drop items marked read, unless they changed after being marked."""
+    return [a for a in attention if read.get(a["key"], -1) < a["time"]]
+
+
+def mark_read(keys):
+    keys = [k for k in keys if KEY_RE.match(k)]
+    now = int(dt.datetime.now().timestamp())
+    read = {k: t for k, t in load_read().items() if now - t < 90 * 86400}
+    read.update({k: now for k in keys})
+    os.makedirs(os.path.dirname(READ_FILE), exist_ok=True)
+    with open(READ_FILE, "w", encoding="utf-8") as f:
+        json.dump(read, f)
+    threads = [k[2:] for k in keys if k.startswith("n:")]
+    with ThreadPoolExecutor(4) as pool:  # best effort; the local mark already hides them
+        list(pool.map(lambda t: subprocess.run(["gh", "api", "-X", "PATCH", f"notifications/threads/{t}"],
+                                               capture_output=True, timeout=20), threads))
 
 
 def local_clone(repo):
@@ -259,6 +291,8 @@ if __name__ == "__main__":
             print(json.dumps(fetch(), separators=(",", ":")))
         except Exception as e:  # the widget shows this instead of stale silence
             print(json.dumps({"ok": False, "error": clean(e, 200)}))
+    elif cmd == "read" and len(sys.argv) > 2:
+        mark_read(sys.argv[2:])
     elif cmd == "open-t3" and len(sys.argv) == 3:
         open_t3(sys.argv[2])
     else:

@@ -51,6 +51,16 @@ BarWidget {
     close()
   }
 
+  // Hide right away; gh-pulse remembers it and marks GitHub notifications read.
+  function markRead(items) {
+    var keys = items.map(function(a) { return String(a.key || "") }).filter(function(k) { return k !== "" })
+    if (!snapshot || keys.length === 0) return
+    Util.execArgv([pluginDir + "gh-pulse", "read"].concat(keys))
+    var s = Object.assign({}, snapshot)
+    s.attention = snapshot.attention.filter(function(a) { return keys.indexOf(a.key) < 0 })
+    snapshot = s
+  }
+
   function cyclePoll() {
     var next = pollChoices[(pollChoices.indexOf(poll) + 1) % pollChoices.length]
     pollOverride = next
@@ -496,10 +506,18 @@ BarWidget {
               anchors.rightMargin: Style.space(8)
               anchors.verticalCenter: parent.verticalCenter
               spacing: Style.space(6)
-              Chip { id: itemT3; visible: itemMouse.containsMouse || itemT3.hovered; label: "T3"; anchors.verticalCenter: parent.verticalCenter; onClicked: root.openInT3(item.modelData.repo) }
+              Chip { id: itemRead; visible: itemMouse.containsMouse || itemRead.hovered || itemT3.hovered; label: strings.t("action.read"); anchors.verticalCenter: parent.verticalCenter; onClicked: root.markRead([item.modelData]) }
+              Chip { id: itemT3; visible: itemMouse.containsMouse || itemRead.hovered || itemT3.hovered; label: "T3"; anchors.verticalCenter: parent.verticalCenter; onClicked: root.openInT3(item.modelData.repo) }
               Label { text: root.ago(item.modelData.time); color: Util.alpha(Commons.Color.popups.text, 0.4); font.pixelSize: Style.font.caption; anchors.verticalCenter: parent.verticalCenter }
             }
           }
+        }
+
+        Chip {
+          visible: root.attentionOpen
+          x: Style.space(8)
+          label: "\u{F012C} " + strings.t("action.readAll")
+          onClicked: root.markRead(root.attention)
         }
 
         Label {

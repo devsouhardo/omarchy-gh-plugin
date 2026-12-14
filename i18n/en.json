@@ -63,5 +63,7 @@
   "tile.avg": "avg %1/day",
   "tile.ofLast": "%1% of %2 (%3)",
   "tile.noLast": "none in %1",
-  "streak": "%1-day streak · best %2"
+  "streak": "%1-day streak · best %2",
+  "action.read": "Read",
+  "action.readAll": "Mark all read"
 }
