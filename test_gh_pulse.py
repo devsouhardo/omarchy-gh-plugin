@@ -12,8 +12,25 @@ loader.exec_module(g)
 today = dt.date(2026, 12, 14)
 days = {(today - dt.timedelta(i)).isoformat(): c for i, c in enumerate([0, 2, 3, 1, 0, 5, 5, 5, 5])}
 s = g.stats(days, today)
-assert (s["today"], s["streak"], s["best"], s["total"]) == (0, 3, 4, 26), s
-assert len(s["counts"]) == 9 and s["counts"][-1] == 0
+assert (s["today"], s["streak"], s["best"]) == (0, 3, 4), s
+
+# Tiles. 2026-12-17 is a Thursday: the week starts Sunday the 13th.
+today = dt.date(2026, 12, 17)
+days = {"2026-12-12": 40, "2026-12-13": 50, "2026-12-14": 1, "2026-12-15": 2, "2026-12-16": 0, "2026-12-17": 4,
+        "2026-12-01": 10, "2026-11-30": 7, "2026-11-01": 3, "2026-10-31": 99, "2026-11-17": 6}
+s = g.stats(days, today)
+assert s["week"] == 57, s
+assert [w["count"] for w in s["weekDays"]] == [50, 1, 2, 0, 4, None, None]
+assert s["weekDays"][0]["date"] == "2026-12-13"
+assert s["month"] == 10 + 40 + 57, s                   # Dec 1..17
+assert (s["lastMonth"], s["lastMonthStart"]) == (16, "2026-11-01"), s
+# 30 days before today, excluding today: Nov 17..Dec 16 = 6+7+10+40+50+1+2
+assert abs(s["avg30"] - 116 / 30) < 1e-9, s
+# Sunday itself starts a new week; January's last month is the prior December.
+s = g.stats({"2027-01-03": 3, "2027-01-02": 9, "2026-12-31": 5}, dt.date(2027, 1, 3))
+assert (s["week"], s["month"], s["lastMonth"], s["lastMonthStart"]) == (3, 12, 5, "2026-12-01"), s
+assert s["weekDays"][0]["date"] == "2027-01-03" and s["weekDays"][1]["count"] is None
+assert g.stats({}, today)["avg30"] == 0
 
 # Untrusted strings: only github.com links, only owner/repo names, bounded text.
 assert g.safe_url("https://github.com/a/b/pull/1") == "https://github.com/a/b/pull/1"

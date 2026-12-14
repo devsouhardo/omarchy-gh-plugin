@@ -93,32 +93,28 @@ def notification_url(n):
 
 
 def stats(days, today):
-    """days: dict date-str -> count. Returns the dense series plus streaks."""
-    if not days:
-        return {"start": today.isoformat(), "counts": [], "today": 0, "streak": 0, "best": 0,
-                "week": 0, "total": 0, "years": {}, "levels": [1, 2, 3]}
-    start = min(dt.date.fromisoformat(d) for d in days)
-    n = (today - start).days + 1
-    counts = [days.get((start + dt.timedelta(i)).isoformat(), 0) for i in range(max(0, n))]
+    """days: dict date-str -> count. Returns the tile numbers plus streaks."""
+    c = lambda d: days.get(d.isoformat(), 0)
     # A streak is still alive until today ends, so a 0 today doesn't break it yet.
-    i, streak = len(counts) - 1, 0
-    if counts and counts[-1] == 0:
-        i -= 1
-    while i >= 0 and counts[i] > 0:
-        streak, i = streak + 1, i - 1
+    d, streak = today - dt.timedelta(1 if c(today) == 0 else 0), 0
+    while c(d) > 0:
+        streak, d = streak + 1, d - dt.timedelta(1)
     best = run = 0
-    for c in counts:
-        run = run + 1 if c else 0
-        best = max(best, run)
-    years = {}
-    for k, c in enumerate(counts):
-        y = str((start + dt.timedelta(k)).year)
-        years[y] = years.get(y, 0) + c
-    nz = sorted(c for c in counts if c)
-    q = lambda p: nz[min(len(nz) - 1, int(len(nz) * p))] if nz else 1
-    return {"start": start.isoformat(), "counts": counts, "today": counts[-1] if counts else 0,
-            "streak": streak, "best": best, "week": sum(counts[-7:]), "total": sum(counts),
-            "years": years, "levels": [q(.25), q(.5), q(.75)]}
+    d = min((dt.date.fromisoformat(k) for k in days), default=today)
+    while d <= today:
+        run = run + 1 if c(d) else 0
+        best, d = max(best, run), d + dt.timedelta(1)
+    sunday = today - dt.timedelta((today.weekday() + 1) % 7)
+    week = [{"date": (sunday + dt.timedelta(i)).isoformat(),
+             "count": c(sunday + dt.timedelta(i)) if sunday + dt.timedelta(i) <= today else None} for i in range(7)]
+    first = today.replace(day=1)
+    last_first = (first - dt.timedelta(1)).replace(day=1)
+    span = lambda a, b: sum(c(a + dt.timedelta(i)) for i in range((b - a).days + 1))
+    return {"today": c(today), "streak": streak, "best": best,
+            "week": sum(w["count"] or 0 for w in week), "weekDays": week,
+            "month": span(first, today), "lastMonth": span(last_first, first - dt.timedelta(1)),
+            "lastMonthStart": last_first.isoformat(),
+            "avg30": span(today - dt.timedelta(30), today - dt.timedelta(1)) / 30}
 
 
 def fetch():

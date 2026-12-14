@@ -1,9 +1,5 @@
 {
   "loading": "Loading GitHub…",
-  "head.streak": "today · %1 day streak · best %2",
-  "head.total": "all time · %1 this week",
-  "range.12m": "12m",
-  "range.all": "All",
   "tip.count": {
     "one": "%1 · %2 contribution",
     "other": "%1 · %2 contributions"
@@ -60,5 +56,12 @@
   "ago.d": "%1d",
   "ago.mo": "%1mo",
   "ago.y": "%1y",
-  "attention.onlyComments": "Unread comments"
+  "attention.onlyComments": "Unread comments",
+  "tile.today": "Today",
+  "tile.week": "This week",
+  "tile.month": "This month",
+  "tile.avg": "avg %1/day",
+  "tile.ofLast": "%1% of %2 (%3)",
+  "tile.noLast": "none in %1",
+  "streak": "%1-day streak · best %2"
 }

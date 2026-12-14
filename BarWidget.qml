@@ -13,7 +13,6 @@ BarWidget {
   property var snapshot: null          // last good fetch
   property string error: ""
   property int now: Math.floor(Date.now() / 1000)
-  property string range: "12m"
   property bool popupOpen: false
   property bool attentionOpen: false
   property string pollOverride: ""     // set from the card until shell.json catches up
@@ -248,6 +247,54 @@ BarWidget {
     MouseArea { id: chipMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: chip.clicked() }
   }
 
+  // A stat tile: caption, number, a small chart (its children), note.
+  component Tile: Rectangle {
+    id: tile
+    property string caption: ""
+    property int value: 0
+    property string note: ""
+    property bool highlight: false
+    default property alias chart: chartSlot.data
+    width: tiles.tileWidth
+    height: tileCol.implicitHeight + Style.space(20)
+    radius: Style.space(10)
+    color: Util.alpha(Commons.Color.popups.text, 0.05)
+    border.width: highlight ? 1 : 0
+    border.color: Util.alpha(Commons.Color.accent, 0.35)
+    Column {
+      id: tileCol
+      x: Style.space(12); y: Style.space(10)
+      width: parent.width - Style.space(24)
+      spacing: Style.space(4)
+      Label { width: parent.width; text: tile.caption; color: Util.alpha(Commons.Color.popups.text, 0.5); font.pixelSize: Style.font.caption }
+      Label {
+        width: parent.width
+        text: Commons.I18n.formatNumber(tile.value)
+        color: tile.highlight ? Commons.Color.accent : Commons.Color.popups.text
+        font.pixelSize: tile.highlight ? Style.font.display : Style.font.title
+        font.bold: true
+        height: Style.font.display * 1.25
+        verticalAlignment: Text.AlignBottom
+      }
+      Item { id: chartSlot; width: parent.width; height: Style.space(44) }
+      Label { width: parent.width; text: tile.note; color: Util.alpha(Commons.Color.popups.text, 0.45); font.pixelSize: Style.font.caption }
+    }
+  }
+
+  // Thin progress bar, fill capped at 100%.
+  component Bar: Item {
+    property real fraction: 0
+    width: parent ? parent.width : 0
+    height: parent ? parent.height : 0
+    Rectangle {
+      id: track
+      anchors.verticalCenter: parent.verticalCenter
+      width: parent.width; height: Style.space(4); radius: height / 2
+      color: Util.alpha(Commons.Color.popups.text, 0.1)
+      Rectangle { width: parent.width * Math.max(0, Math.min(1, parent.parent.fraction)); height: parent.height; radius: parent.radius; color: Commons.Color.accent }
+    }
+  }
+
   component Divider: Rectangle {
     width: parent ? parent.width : 0
     height: 1
@@ -263,7 +310,7 @@ BarWidget {
     contentWidth: popup.fittedContentWidth(Style.space(560))
     contentHeight: popup.fittedContentHeight(card.implicitHeight)
 
-    // Scrolls only when the card is taller than the screen (All + expanded list).
+    // Scrolls only when the card is taller than the screen (expanded list).
     Flickable {
       anchors.fill: parent
       contentHeight: card.implicitHeight
@@ -276,100 +323,112 @@ BarWidget {
       width: parent.width
       spacing: Style.space(12)
 
-      // Header: today, streak, all-time
-      Item {
+      // Today / this week / this month
+      Row {
+        id: tiles
         width: parent.width
-        height: headLeft.implicitHeight
-        Row {
-          id: headLeft
-          spacing: Style.space(8)
-          Label {
-            text: root.cal ? Commons.I18n.formatNumber(root.cal.today) : "–"
-            color: Commons.Color.accent
-            font.pixelSize: Style.font.display
-            font.bold: true
-          }
-          Label {
-            anchors.baseline: parent.children[0].baseline
-            text: root.cal ? strings.t("head.streak").arg(root.cal.streak).arg(root.cal.best) : (root.error ? root.error : strings.t("loading"))
-            color: root.error && !root.cal ? Commons.Color.urgent : Util.alpha(Commons.Color.popups.text, 0.6)
-            width: Math.min(implicitWidth, card.width - headRight.implicitWidth - Style.space(60))
+        spacing: Style.space(8)
+        visible: !!root.cal
+        readonly property real tileWidth: (width - spacing * 2) / 3
+
+        Tile {
+          caption: strings.t("tile.today")
+          value: root.cal ? root.cal.today : 0
+          highlight: true
+          note: root.cal ? strings.t("tile.avg").arg(Commons.I18n.formatNumber(Math.round(root.cal.avg30))) : ""
+          Bar { fraction: root.cal && root.cal.avg30 > 0 ? root.cal.today / root.cal.avg30 : (root.cal && root.cal.today > 0 ? 1 : 0) }
+        }
+
+        Tile {
+          id: weekTile
+          caption: strings.t("tile.week")
+          value: root.cal ? root.cal.week : 0
+          readonly property var days: root.cal ? root.cal.weekDays : []
+          readonly property int peak: Math.max.apply(null, [1].concat(days.map(function(d) { return d.count || 0 })))
+          Row {
+            id: weekBars
+            width: parent.width
+            spacing: Style.space(3)
+            readonly property real barWidth: (width - spacing * 6) / 7
+            Repeater {
+              model: weekTile.days
+              Column {
+                id: dayCol
+                required property var modelData
+                required property int index
+                readonly property bool future: modelData.count === null
+                readonly property bool isToday: !future && (index === 6 || weekTile.days[index + 1].count === null)
+                width: weekBars.barWidth
+                spacing: Style.space(2)
+                Item {
+                  width: parent.width
+                  height: Style.space(26)
+                  Rectangle {
+                    anchors.bottom: parent.bottom
+                    width: parent.width
+                    radius: Style.space(2)
+                    height: dayCol.future || !dayCol.modelData.count ? Style.space(2)
+                      : Math.max(Style.space(3), parent.height * dayCol.modelData.count / weekTile.peak)
+                    color: dayCol.future ? Util.alpha(Commons.Color.popups.text, 0.08)
+                      : !dayCol.modelData.count ? Util.alpha(Commons.Color.popups.text, 0.25)
+                      : dayCol.isToday ? Commons.Color.popups.text : Commons.Color.accent
+                  }
+                  MouseArea { id: dayMouse; anchors.fill: parent; hoverEnabled: true }
+                  Rectangle {
+                    visible: dayMouse.containsMouse && !dayCol.future
+                    z: 2
+                    color: Commons.Color.tooltip.background
+                    border.width: 1
+                    border.color: Util.alpha(Commons.Color.tooltip.border, 0.25)
+                    radius: Style.space(6)
+                    width: tipText.implicitWidth + Style.space(14)
+                    height: tipText.implicitHeight + Style.space(8)
+                    x: (parent.width - width) / 2
+                    y: -height - Style.space(4)
+                    Text {
+                      id: tipText
+                      anchors.centerIn: parent
+                      textFormat: Text.PlainText
+                      text: dayCol.future ? "" : strings.tn("tip.count", dayCol.modelData.count)
+                        .arg(new Date(dayCol.modelData.date + "T00:00:00").toLocaleDateString(Qt.locale(Commons.I18n.formatLocale), "ddd, MMM d"))
+                        .arg(Commons.I18n.formatNumber(dayCol.modelData.count))
+                      color: Commons.Color.tooltip.text
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.caption
+                    }
+                  }
+                }
+                Label {
+                  width: parent.width
+                  horizontalAlignment: Text.AlignHCenter
+                  text: new Date(dayCol.modelData.date + "T00:00:00").toLocaleDateString(Qt.locale(Commons.I18n.formatLocale), "ddd").charAt(0)
+                  color: Util.alpha(Commons.Color.popups.text, dayCol.isToday ? 0.8 : 0.4)
+                  font.pixelSize: Style.font.caption
+                  elide: Text.ElideNone
+                }
+              }
+            }
           }
         }
-        Column {
-          id: headRight
-          anchors.right: parent.right
-          anchors.verticalCenter: parent.verticalCenter
-          Label {
-            anchors.right: parent.right
-            text: root.cal ? Commons.I18n.formatNumber(root.cal.total) : ""
-            font.pixelSize: Style.font.title
-            font.bold: true
-          }
-          Label {
-            anchors.right: parent.right
-            text: root.cal ? strings.t("head.total").arg(Commons.I18n.formatNumber(root.cal.week)) : ""
-            color: Util.alpha(Commons.Color.popups.text, 0.5)
-            font.pixelSize: Style.font.caption
-          }
+
+        Tile {
+          caption: strings.t("tile.month")
+          value: root.cal ? root.cal.month : 0
+          readonly property string lastName: root.cal ? new Date(root.cal.lastMonthStart + "T00:00:00").toLocaleDateString(Qt.locale(Commons.I18n.formatLocale), "MMM") : ""
+          note: !root.cal ? "" : root.cal.lastMonth > 0
+            ? strings.t("tile.ofLast").arg(Math.round(100 * root.cal.month / root.cal.lastMonth)).arg(lastName).arg(Commons.I18n.formatNumber(root.cal.lastMonth))
+            : strings.t("tile.noLast").arg(lastName)
+          Bar { fraction: root.cal && root.cal.lastMonth > 0 ? root.cal.month / root.cal.lastMonth : (root.cal && root.cal.month > 0 ? 1 : 0) }
         }
       }
 
-      // Range chips
-      Flow {
+      // Streak line (also carries loading / error before the first fetch)
+      Label {
         width: parent.width
-        spacing: Style.space(4)
-        visible: !!root.cal
-        Repeater {
-          model: {
-            if (!root.cal) return []
-            var ys = Object.keys(root.cal.years).sort().reverse()
-            return ["12m"].concat(ys).concat(["all"])
-          }
-          Chip {
-            required property string modelData
-            label: modelData === "12m" ? strings.t("range.12m") : modelData === "all" ? strings.t("range.all") : modelData
-            on: root.range === modelData
-            onClicked: root.range = modelData
-          }
-        }
-      }
-
-      // Heatmap + its hover tooltip
-      Heatmap {
-        id: heatmap
-        width: parent.width
-        visible: !!root.cal
-        counts: root.cal ? root.cal.counts : []
-        start: root.cal ? root.cal.start : ""
-        levels: root.cal ? root.cal.levels : [1, 2, 3]
-        range: root.range
-
-        Rectangle {
-          visible: !!heatmap.hovered
-          z: 2
-          color: Commons.Color.tooltip.background
-          border.width: 1
-          border.color: Util.alpha(Commons.Color.tooltip.border, 0.25)
-          radius: Style.space(6)
-          width: tipText.implicitWidth + Style.space(14)
-          height: tipText.implicitHeight + Style.space(8)
-          x: heatmap.hovered ? Math.max(0, Math.min(heatmap.width - width, heatmap.hovered.x - width / 2)) : 0
-          y: heatmap.hovered ? heatmap.hovered.y - height - Style.space(4) : 0
-          Text {
-            id: tipText
-            anchors.centerIn: parent
-            textFormat: Text.PlainText
-            text: heatmap.hovered
-              ? strings.tn("tip.count", heatmap.hovered.count)
-                  .arg(heatmap.hovered.date.toLocaleDateString(Qt.locale(Commons.I18n.formatLocale), "ddd, MMM d yyyy"))
-                  .arg(Commons.I18n.formatNumber(heatmap.hovered.count))
-              : ""
-            color: Commons.Color.tooltip.text
-            font.family: Style.font.family
-            font.pixelSize: Style.font.caption
-          }
-        }
+        text: root.cal ? strings.t("streak").arg(Commons.I18n.formatNumber(root.cal.streak)).arg(Commons.I18n.formatNumber(root.cal.best))
+          : (root.error ? root.error : strings.t("loading"))
+        color: root.error && !root.cal ? Commons.Color.urgent : Util.alpha(Commons.Color.popups.text, 0.5)
+        font.pixelSize: Style.font.caption
       }
 
       Divider { visible: !!root.snapshot }
