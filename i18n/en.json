@@ -5,8 +5,8 @@
     "other": "%1 · %2 contributions"
   },
   "attention.title": {
-    "one": "%1 thing needs you",
-    "other": "%1 things need you"
+    "one": "%1 needs attention",
+    "other": "%1 need attention"
   },
   "attention.more": "+%1 more on GitHub",
   "count.review": {
@@ -27,12 +27,12 @@
     "one": "review requested",
     "other": "%1 reviews requested"
   },
-  "status.ciPr": "CI failing on #%1",
-  "status.ciMain": "CI failing on default branch",
-  "status.changes": "changes requested on #%1",
+  "status.ciPr": "CI failed #%1",
+  "status.ciMain": "CI failed",
+  "status.changes": "Changes #%1",
   "status.comments": {
-    "one": "%1 unread comment",
-    "other": "%1 unread comments"
+    "one": "%1 unread",
+    "other": "%1 unread"
   },
   "status.prs": {
     "one": "%1 open PR",
@@ -42,13 +42,12 @@
     "one": "%1 issue assigned",
     "other": "%1 issues assigned"
   },
-  "status.quiet": "all quiet",
   "repos.title": "Recent repos",
   "action.open": "Open",
-  "foot.synced": "synced %1",
+  "foot.synced": "Synced %1",
   "foot.syncing": "syncing…",
-  "foot.refresh": "refresh",
-  "foot.every": "every %1",
+  "foot.refresh": "Refresh",
+  "foot.every": "%1",
   "foot.manual": "manual",
   "ago.now": "now",
   "ago.m": "%1m",
@@ -60,10 +59,14 @@
   "tile.today": "Today",
   "tile.week": "This week",
   "tile.month": "This month",
-  "tile.avg": "avg %1/day",
-  "tile.ofLast": "%1% of %2 (%3)",
+  "tile.avg": "Avg %1/day",
+  "tile.ofLast": "%1% of %2 · %3",
   "tile.noLast": "none in %1",
-  "streak": "%1-day streak · best %2",
+  "streak": "%1-day streak",
   "action.read": "Read",
-  "action.readAll": "Mark all read"
+  "action.readAll": "Mark all read",
+  "best": {
+    "one": "Best %1 day",
+    "other": "Best %1 days"
+  }
 }
