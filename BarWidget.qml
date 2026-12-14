@@ -1,0 +1,561 @@
+import QtQuick
+import Quickshell.Io
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+
+BarWidget {
+  id: root
+  moduleName: "souhardo.github-pulse"
+
+  // ---- data -------------------------------------------------------------
+  readonly property string pluginDir: decodeURIComponent(String(Qt.resolvedUrl(".")).replace(/^file:\/\//, ""))
+  property var snapshot: null          // last good fetch
+  property string error: ""
+  property int now: Math.floor(Date.now() / 1000)
+  property string range: "12m"
+  property bool popupOpen: false
+  property bool attentionOpen: false
+  property string pollOverride: ""     // set from the card until shell.json catches up
+
+  readonly property var pollChoices: ["5m", "15m", "30m", "1h", "off"]
+  readonly property string poll: pollOverride || String(setting("poll", "15m"))
+  readonly property int pollMinutes: ({ "5m": 5, "15m": 15, "30m": 30, "1h": 60 })[poll] || 0
+
+  readonly property var cal: snapshot ? snapshot.calendar : null
+  readonly property var attention: snapshot ? snapshot.attention : []
+  // Unread comments are counted in the card but don't take over the pill.
+  readonly property var urgent: attention.filter(function(a) { return a.kind !== "comment" })
+  readonly property bool atRisk: !!cal && cal.today === 0 && cal.streak > 0 && new Date(now * 1000).getHours() >= 20
+
+  function refresh() {
+    if (!fetchProc.running) fetchProc.running = true
+  }
+
+  function ingest(raw) {
+    try {
+      var d = JSON.parse(String(raw || "").trim())
+      if (d.ok) { snapshot = d; error = "" } else { error = String(d.error || "fetch failed").slice(0, 200) }
+    } catch (e) {
+      error = "gh-pulse returned no data"
+    }
+  }
+
+  function openUrl(url) {
+    url = String(url || "")
+    if (url.indexOf("https://github.com/") === 0) Util.execArgv(["xdg-open", url])
+    close()
+  }
+
+  function openInT3(repo) {
+    if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(String(repo))) Util.execArgv([pluginDir + "gh-pulse", "open-t3", repo])
+    close()
+  }
+
+  function cyclePoll() {
+    var next = pollChoices[(pollChoices.indexOf(poll) + 1) % pollChoices.length]
+    pollOverride = next
+    Util.execArgv(["omarchy", "bar", "set", moduleName, "poll", next])
+  }
+
+  // Shape the bar's summon/hide/toggle routing expects, so a hotkey can run
+  // `omarchy-shell shell toggle souhardo.github-pulse`.
+  readonly property bool opened: popupOpen
+  function open() { popupOpen = true }
+  function close() { popupOpen = false }
+
+  function ago(ts) {
+    var s = Math.max(0, now - ts)
+    if (s < 60) return strings.t("ago.now")
+    if (s < 3600) return strings.t("ago.m").arg(Math.floor(s / 60))
+    if (s < 86400) return strings.t("ago.h").arg(Math.floor(s / 3600))
+    if (s < 86400 * 30) return strings.t("ago.d").arg(Math.floor(s / 86400))
+    if (s < 86400 * 365) return strings.t("ago.mo").arg(Math.floor(s / 86400 / 30))
+    return strings.t("ago.y").arg(Math.floor(s / 86400 / 365))
+  }
+
+  function kindColor(kind) {
+    if (kind === "ci") return Commons.Color.urgent
+    if (kind === "changes") return Commons.Color.warning
+    if (kind === "comment" || kind === "quiet") return Util.alpha(Commons.Color.popups.text, 0.5)
+    return Commons.Color.accent
+  }
+
+  function kindGlyph(kind) {
+    return ({ review: "\u{F06D0}", ci: "\u{F0159}", changes: "\u{F05D6}", mention: "\u{F0065}", comment: "\u{F0189}" })[kind] || "\u{F02A4}"
+  }
+
+  function shortRepo(name) {
+    var n = String(name).split("/")[1] || name
+    return n.length > 22 ? n.slice(0, 21) + "…" : n
+  }
+
+  // One line of plain words per repo, most urgent first; [kind, text] pairs.
+  function repoStatus(r) {
+    var out = []
+    if (r.reviews > 0) out.push(["review", strings.tn("status.review", r.reviews).arg(r.reviews)])
+    if (r.ciFailing.length > 0) out.push(["ci", strings.t("status.ciPr").arg(r.ciFailing[0])])
+    else if (r.mainCi === "failure" || r.mainCi === "error") out.push(["ci", strings.t("status.ciMain")])
+    if (r.changes.length > 0) out.push(["changes", strings.t("status.changes").arg(r.changes[0])])
+    if (r.comments > 0) out.push(["comment", strings.tn("status.comments", r.comments).arg(r.comments)])
+    if (out.length < 2 && r.prs > 0) out.push(["quiet", strings.tn("status.prs", r.prs).arg(r.prs)])
+    if (out.length < 2 && r.issues > 0) out.push(["quiet", strings.tn("status.issues", r.issues).arg(r.issues)])
+    if (out.length === 0) out.push(["quiet", strings.t("status.quiet")])
+    return out.slice(0, 2)
+  }
+
+  function breakdown() {
+    var order = ["review", "ci", "changes", "mention", "comment"], n = {}, parts = []
+    attention.forEach(function(a) { n[a.kind] = (n[a.kind] || 0) + 1 })
+    order.forEach(function(k) { if (n[k]) parts.push(strings.tn("count." + k, n[k]).arg(n[k])) })
+    return parts.join(" · ")
+  }
+
+  Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
+  Process {
+    id: fetchProc
+    command: [root.pluginDir + "gh-pulse", "fetch"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.ingest(text)
+    }
+  }
+
+  // ponytail: each monitor's bar polls on its own; share via a service plugin if that ever matters.
+  Timer {
+    interval: Math.max(1, root.pollMinutes) * 60000
+    running: root.pollMinutes > 0
+    repeat: true
+    onTriggered: root.refresh()
+  }
+
+  // Minute tick for "2m ago" and the 8pm streak check; starts no process.
+  Timer {
+    interval: 60000
+    running: true
+    repeat: true
+    onTriggered: root.now = Math.floor(Date.now() / 1000)
+  }
+
+  Component.onCompleted: refresh()
+  onPopupOpenChanged: {
+    if (!popupOpen) { attentionOpen = false; return }
+    now = Math.floor(Date.now() / 1000)
+    if (!snapshot || now - snapshot.fetchedAt > 60) refresh()
+  }
+
+  // ---- the pill ---------------------------------------------------------
+  readonly property string pillKind: urgent.length > 0 ? urgent[0].kind : (atRisk ? "risk" : "")
+  readonly property color pillTint: pillKind === "risk" ? Commons.Color.warning : (pillKind ? kindColor(pillKind) : Commons.Color.foreground)
+  // Glyph + one number: today's count, the urgent count, or the streak at risk.
+  readonly property string pillText: {
+    if (vertical) return ""
+    if (!cal) return error ? "!" : ""
+    if (urgent.length > 0) return String(urgent.length)
+    if (atRisk) return String(cal.streak)
+    return Commons.I18n.formatNumber(cal.today)
+  }
+
+  implicitWidth: vertical ? barSize : pill.width + Style.space(6)
+  implicitHeight: vertical ? pill.height + Style.space(6) : barSize
+
+  Rectangle {
+    id: pill
+    anchors.centerIn: parent
+    height: Math.round(root.barSize * 0.62)
+    width: root.vertical || !pillLabel.visible ? height : pillRow.implicitWidth + Style.space(14)
+    radius: height / 2
+    color: root.pillKind && root.pillKind !== "risk"
+      ? Util.alpha(root.pillTint, pillMouse.containsMouse ? 0.26 : 0.18)
+      : Util.alpha(Commons.Color.foreground, pillMouse.containsMouse ? 0.12 : 0.07)
+    border.width: root.pillKind === "risk" ? 1 : 0
+    border.color: root.pillTint
+    scale: pillMouse.pressed ? 0.96 : 1
+
+    Behavior on color { ColorAnimation { duration: Style.duration(180) } }
+    Behavior on width { NumberAnimation { duration: Style.duration(180); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut } }
+    Behavior on scale { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
+
+    Row {
+      id: pillRow
+      anchors.centerIn: parent
+      spacing: Style.space(4)
+      Text {
+        textFormat: Text.PlainText
+        text: root.pillKind && root.pillKind !== "risk" ? root.kindGlyph(root.pillKind) : (root.pillKind === "risk" ? "\u{F0238}" : "\u{F02A4}")
+        color: root.pillKind ? root.pillTint : Commons.Color.accent
+        font.family: root.bar ? root.bar.fontFamily : Style.font.family
+        font.pixelSize: Style.font.body
+        anchors.verticalCenter: parent.verticalCenter
+        opacity: root.error && !root.cal ? 0.45 : 1
+      }
+      Text {
+        id: pillLabel
+        visible: text !== ""
+        textFormat: Text.PlainText
+        text: root.pillText
+        color: root.pillKind ? root.pillTint : (root.bar ? root.bar.barForeground : Commons.Color.foreground)
+        font.family: root.bar ? root.bar.fontFamily : Style.font.family
+        font.pixelSize: Style.font.bodySmall
+        anchors.verticalCenter: parent.verticalCenter
+      }
+    }
+
+    MouseArea {
+      id: pillMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
+      onClicked: function(mouse) {
+        if (mouse.button === Qt.LeftButton) root.popupOpen = !root.popupOpen
+        else if (mouse.button === Qt.MiddleButton) root.refresh()
+        else root.openUrl("https://github.com/notifications")
+      }
+    }
+  }
+
+  // ---- the card ---------------------------------------------------------
+  component Label: Text {
+    textFormat: Text.PlainText
+    color: Commons.Color.popups.text
+    font.family: Style.font.family
+    font.pixelSize: Style.font.body
+    elide: Text.ElideRight
+  }
+
+  component Chip: Rectangle {
+    id: chip
+    property string label: ""
+    property bool on: false
+    property color tint: Commons.Color.popups.text
+    readonly property alias hovered: chipMouse.containsMouse
+    signal clicked()
+    implicitWidth: chipText.implicitWidth + Style.space(14)
+    implicitHeight: chipText.implicitHeight + Style.space(4)
+    radius: Style.space(5)
+    color: on ? Util.alpha(Commons.Color.accent, 0.2) : Util.alpha(tint, chipMouse.containsMouse ? 0.14 : 0.07)
+    Text {
+      id: chipText
+      anchors.centerIn: parent
+      textFormat: Text.PlainText
+      text: chip.label
+      color: chip.on ? Commons.Color.accent : chip.tint
+      font.family: Style.font.family
+      font.pixelSize: Style.font.caption
+    }
+    MouseArea { id: chipMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: chip.clicked() }
+  }
+
+  component Divider: Rectangle {
+    width: parent ? parent.width : 0
+    height: 1
+    color: Util.alpha(Commons.Color.popups.text, 0.08)
+  }
+
+  PopupCard {
+    id: popup
+    anchorItem: root
+    bar: root.bar
+    owner: root
+    open: root.popupOpen
+    contentWidth: popup.fittedContentWidth(Style.space(560))
+    contentHeight: popup.fittedContentHeight(card.implicitHeight)
+
+    // Scrolls only when the card is taller than the screen (All + expanded list).
+    Flickable {
+      anchors.fill: parent
+      contentHeight: card.implicitHeight
+      clip: true
+      boundsBehavior: Flickable.StopAtBounds
+      interactive: contentHeight > height
+
+    Column {
+      id: card
+      width: parent.width
+      spacing: Style.space(12)
+
+      // Header: today, streak, all-time
+      Item {
+        width: parent.width
+        height: headLeft.implicitHeight
+        Row {
+          id: headLeft
+          spacing: Style.space(8)
+          Label {
+            text: root.cal ? Commons.I18n.formatNumber(root.cal.today) : "–"
+            color: Commons.Color.accent
+            font.pixelSize: Style.font.display
+            font.bold: true
+          }
+          Label {
+            anchors.baseline: parent.children[0].baseline
+            text: root.cal ? strings.t("head.streak").arg(root.cal.streak).arg(root.cal.best) : (root.error ? root.error : strings.t("loading"))
+            color: root.error && !root.cal ? Commons.Color.urgent : Util.alpha(Commons.Color.popups.text, 0.6)
+            width: Math.min(implicitWidth, card.width - headRight.implicitWidth - Style.space(60))
+          }
+        }
+        Column {
+          id: headRight
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          Label {
+            anchors.right: parent.right
+            text: root.cal ? Commons.I18n.formatNumber(root.cal.total) : ""
+            font.pixelSize: Style.font.title
+            font.bold: true
+          }
+          Label {
+            anchors.right: parent.right
+            text: root.cal ? strings.t("head.total").arg(Commons.I18n.formatNumber(root.cal.week)) : ""
+            color: Util.alpha(Commons.Color.popups.text, 0.5)
+            font.pixelSize: Style.font.caption
+          }
+        }
+      }
+
+      // Range chips
+      Flow {
+        width: parent.width
+        spacing: Style.space(4)
+        visible: !!root.cal
+        Repeater {
+          model: {
+            if (!root.cal) return []
+            var ys = Object.keys(root.cal.years).sort().reverse()
+            return ["12m"].concat(ys).concat(["all"])
+          }
+          Chip {
+            required property string modelData
+            label: modelData === "12m" ? strings.t("range.12m") : modelData === "all" ? strings.t("range.all") : modelData
+            on: root.range === modelData
+            onClicked: root.range = modelData
+          }
+        }
+      }
+
+      // Heatmap + its hover tooltip
+      Heatmap {
+        id: heatmap
+        width: parent.width
+        visible: !!root.cal
+        counts: root.cal ? root.cal.counts : []
+        start: root.cal ? root.cal.start : ""
+        levels: root.cal ? root.cal.levels : [1, 2, 3]
+        range: root.range
+
+        Rectangle {
+          visible: !!heatmap.hovered
+          z: 2
+          color: Commons.Color.tooltip.background
+          border.width: 1
+          border.color: Util.alpha(Commons.Color.tooltip.border, 0.25)
+          radius: Style.space(6)
+          width: tipText.implicitWidth + Style.space(14)
+          height: tipText.implicitHeight + Style.space(8)
+          x: heatmap.hovered ? Math.max(0, Math.min(heatmap.width - width, heatmap.hovered.x - width / 2)) : 0
+          y: heatmap.hovered ? heatmap.hovered.y - height - Style.space(4) : 0
+          Text {
+            id: tipText
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: heatmap.hovered
+              ? strings.tn("tip.count", heatmap.hovered.count)
+                  .arg(heatmap.hovered.date.toLocaleDateString(Qt.locale(Commons.I18n.formatLocale), "ddd, MMM d yyyy"))
+                  .arg(Commons.I18n.formatNumber(heatmap.hovered.count))
+              : ""
+            color: Commons.Color.tooltip.text
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+          }
+        }
+      }
+
+      Divider { visible: !!root.snapshot }
+
+      // Needs you: one calm line, expands in place
+      Column {
+        width: parent.width
+        spacing: Style.space(2)
+        visible: root.attention.length > 0
+
+        Rectangle {
+          width: parent.width
+          height: attnRow.implicitHeight + Style.space(14)
+          radius: Style.space(8)
+          color: Util.alpha(root.urgent.length > 0 ? Commons.Color.warning : Commons.Color.popups.text, attnMouse.containsMouse ? 0.12 : 0.06)
+          Row {
+            id: attnRow
+            anchors.verticalCenter: parent.verticalCenter
+            x: Style.space(10)
+            spacing: Style.space(8)
+            Label {
+              text: "● " + (root.urgent.length > 0
+                ? strings.tn("attention.title", root.urgent.length).arg(root.urgent.length)
+                : strings.t("attention.onlyComments"))
+              color: root.urgent.length > 0 ? Commons.Color.warning : Util.alpha(Commons.Color.popups.text, 0.6)
+            }
+          }
+          Label {
+            anchors.right: parent.right
+            anchors.rightMargin: Style.space(10)
+            anchors.verticalCenter: parent.verticalCenter
+            width: Math.min(implicitWidth, parent.width - attnRow.implicitWidth - Style.space(40))
+            text: root.breakdown() + (root.attentionOpen ? "  \u{F0140}" : "  \u{F0142}")
+            color: Util.alpha(Commons.Color.popups.text, 0.5)
+            font.pixelSize: Style.font.caption
+            horizontalAlignment: Text.AlignRight
+          }
+          MouseArea { id: attnMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.attentionOpen = !root.attentionOpen }
+        }
+
+        Repeater {
+          model: root.attentionOpen ? root.attention.slice(0, 8) : []
+          Rectangle {
+            id: item
+            required property var modelData
+            width: card.width
+            height: Style.space(28)
+            radius: Style.space(6)
+            color: itemMouse.containsMouse ? Util.alpha(Commons.Color.popups.text, 0.06) : "transparent"
+            MouseArea { id: itemMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.openUrl(item.modelData.url) }
+            Row {
+              anchors.verticalCenter: parent.verticalCenter
+              x: Style.space(8)
+              spacing: Style.space(8)
+              Label { text: root.kindGlyph(item.modelData.kind); color: root.kindColor(item.modelData.kind); anchors.verticalCenter: parent.verticalCenter }
+              Label {
+                anchors.verticalCenter: parent.verticalCenter
+                width: item.width - Style.space(130)
+                text: root.shortRepo(item.modelData.repo) + (item.modelData.number ? " #" + item.modelData.number : "") + "  " + item.modelData.title
+                font.pixelSize: Style.font.bodySmall
+              }
+            }
+            Row {
+              anchors.right: parent.right
+              anchors.rightMargin: Style.space(8)
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(6)
+              Chip { id: itemT3; visible: itemMouse.containsMouse || itemT3.hovered; label: "T3"; anchors.verticalCenter: parent.verticalCenter; onClicked: root.openInT3(item.modelData.repo) }
+              Label { text: root.ago(item.modelData.time); color: Util.alpha(Commons.Color.popups.text, 0.4); font.pixelSize: Style.font.caption; anchors.verticalCenter: parent.verticalCenter }
+            }
+          }
+        }
+
+        Label {
+          visible: root.attentionOpen && root.attention.length > 8
+          x: Style.space(8)
+          text: strings.t("attention.more").arg(root.attention.length - 8)
+          color: Commons.Color.accent
+          font.pixelSize: Style.font.caption
+          MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.openUrl("https://github.com/notifications") }
+        }
+      }
+
+      // Recent repos
+      Column {
+        width: parent.width
+        spacing: Style.space(2)
+        visible: !!root.snapshot
+
+        Label {
+          text: strings.t("repos.title")
+          color: Util.alpha(Commons.Color.popups.text, 0.45)
+          font.pixelSize: Style.font.caption
+          font.capitalization: Font.AllUppercase
+          font.letterSpacing: 0.8
+          bottomPadding: Style.space(4)
+        }
+
+        Repeater {
+          model: root.snapshot ? root.snapshot.repos : []
+          Rectangle {
+            id: repoRow
+            required property var modelData
+            readonly property var status: root.repoStatus(modelData)
+            readonly property bool hot: rowMouse.containsMouse || openChip.hovered || t3Chip.hovered
+            width: card.width
+            height: repoCol.implicitHeight + Style.space(12)
+            radius: Style.space(8)
+            color: hot ? Util.alpha(Commons.Color.popups.text, 0.06) : "transparent"
+            Behavior on color { ColorAnimation { duration: Style.duration(120) } }
+
+            MouseArea { id: rowMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.openUrl(repoRow.modelData.url) }
+
+            Rectangle {
+              x: Style.space(8)
+              anchors.verticalCenter: parent.verticalCenter
+              width: Style.space(7); height: width; radius: width / 2
+              color: repoRow.status[0][0] === "quiet" ? Util.alpha(Commons.Color.popups.text, 0.2) : root.kindColor(repoRow.status[0][0])
+            }
+            Column {
+              id: repoCol
+              x: Style.space(24)
+              anchors.verticalCenter: parent.verticalCenter
+              width: parent.width - x - actions.width - Style.space(16)
+              spacing: Style.space(1)
+              Label {
+                width: parent.width
+                text: repoRow.modelData.name
+                color: Commons.Color.popups.text
+              }
+              Row {
+                spacing: Style.space(6)
+                Repeater {
+                  model: repoRow.status
+                  Label {
+                    required property var modelData
+                    required property int index
+                    text: (index > 0 ? "· " : "") + modelData[1]
+                    color: root.kindColor(modelData[0])
+                    font.pixelSize: Style.font.caption
+                  }
+                }
+              }
+            }
+            Row {
+              id: actions
+              anchors.right: parent.right
+              anchors.rightMargin: Style.space(8)
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(6)
+              Chip { id: openChip; visible: repoRow.hot; label: strings.t("action.open"); anchors.verticalCenter: parent.verticalCenter; onClicked: root.openUrl(repoRow.modelData.url) }
+              Chip { id: t3Chip; visible: repoRow.hot; label: "T3"; anchors.verticalCenter: parent.verticalCenter; onClicked: root.openInT3(repoRow.modelData.name) }
+              Label {
+                anchors.verticalCenter: parent.verticalCenter
+                width: Style.space(30)
+                horizontalAlignment: Text.AlignRight
+                text: root.ago(repoRow.modelData.time)
+                color: Util.alpha(Commons.Color.popups.text, 0.4)
+                font.pixelSize: Style.font.caption
+              }
+            }
+          }
+        }
+      }
+
+      // Footer: sync state, refresh, poll interval (saved to shell.json)
+      Item {
+        width: parent.width
+        height: footRow.implicitHeight
+        Label {
+          anchors.verticalCenter: parent.verticalCenter
+          text: fetchProc.running ? strings.t("foot.syncing")
+            : root.snapshot ? strings.t("foot.synced").arg(root.ago(root.snapshot.fetchedAt)) + (root.error ? "  ·  " + root.error : "") : ""
+          color: root.error && root.snapshot ? Commons.Color.urgent : Util.alpha(Commons.Color.popups.text, 0.4)
+          font.pixelSize: Style.font.caption
+          width: parent.width - footRow.implicitWidth - Style.space(12)
+        }
+        Row {
+          id: footRow
+          anchors.right: parent.right
+          spacing: Style.space(4)
+          Chip { label: "\u{F0450} " + strings.t("foot.refresh"); onClicked: root.refresh() }
+          Chip { label: "\u{F0150} " + (root.pollMinutes > 0 ? strings.t("foot.every").arg(root.poll) : strings.t("foot.manual")); onClicked: root.cyclePoll() }
+        }
+      }
+    }
+    }
+  }
+}

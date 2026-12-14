@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "id": "souhardo.github-pulse",
+  "name": "GitHub Pulse",
+  "version": "1.0.0",
+  "author": "souhardo",
+  "description": "GitHub contributions, streak, and what needs you: a calm pill that names the most urgent review, CI failure, change request, or mention, and a card with an all-time heatmap and your last 5 repos.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "GitHub Pulse",
+    "description": "Contributions, streak, and GitHub items that need you. Uses the gh CLI login.",
+    "category": "Info",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": { "poll": "15m" },
+    "schema": [
+      {
+        "key": "poll",
+        "type": "enum",
+        "label": "Refresh",
+        "options": ["5m", "15m", "30m", "1h", "off"],
+        "defaultValue": "15m",
+        "description": "How often to fetch from GitHub in the background (about 5 API calls each time). 'off' fetches only when you open the card or middle-click the pill."
+      }
+    ]
+  },
+  "license": "MIT"
+}

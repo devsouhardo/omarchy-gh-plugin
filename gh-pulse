@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""GitHub Pulse data source for the Omarchy bar plugin.
+
+  gh-pulse fetch             print one JSON snapshot (contributions, repos, attention)
+  gh-pulse open-t3 OWNER/REPO  open the local clone in T3 Code, cloning it first if needed
+
+All GitHub access goes through the `gh` CLI, so it uses the user's existing login.
+"""
+import datetime as dt
+import json
+import os
+import re
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+
+REPO_RE = re.compile(r"^(?!\.{1,2}/)[A-Za-z0-9_.-]{1,100}/(?!\.{1,2}$)[A-Za-z0-9_.-]{1,100}$")
+GH_URL = "https://github.com/"
+CLONE_ROOTS = ["~/Work", "~/orca", "~/Projects", "~/code", "~/src", "~/dev"]
+SKIP_EVENTS = {"WatchEvent", "ForkEvent", "PublicEvent", "MemberEvent"}
+PRIORITY = {"review": 0, "ci": 1, "changes": 2, "mention": 3, "comment": 4}
+
+
+def gh(*args, timeout=40):
+    out = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=timeout)
+    if out.returncode != 0:
+        raise RuntimeError((out.stderr or "gh failed").strip().splitlines()[-1][:200])
+    return json.loads(out.stdout or "null")
+
+
+def gql(query):
+    data = gh("api", "graphql", "-f", "query=" + query)
+    if data.get("errors") and not data.get("data"):
+        raise RuntimeError(str(data["errors"][0].get("message", "graphql error"))[:200])
+    return data["data"]
+
+
+def clean(s, n=160):
+    return re.sub(r"\s+", " ", str(s or "")).strip()[:n]
+
+
+def safe_url(u):
+    u = str(u or "")
+    return u if u.startswith(GH_URL) and len(u) < 400 else ""
+
+
+def safe_repo(r):
+    r = str(r or "")
+    return r if REPO_RE.match(r) else ""
+
+
+def stamp(s):
+    try:
+        return int(dt.datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp())
+    except ValueError:
+        return 0
+
+
+PR_FIELDS = """... on PullRequest { number title url updatedAt reviewDecision
+  repository { nameWithOwner }
+  commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } }"""
+
+
+def search(alias, q):
+    return f'{alias}: search(query: "{q}", type: ISSUE, first: 50) {{ issueCount nodes {{ {PR_FIELDS} ... on Issue {{ number title url updatedAt repository {{ nameWithOwner }} }} }} }}'
+
+
+def calendar_query(years):
+    parts = []
+    for y in years:
+        parts.append(f'y{y}: contributionsCollection(from: "{y}-01-01T00:00:00Z", to: "{y}-12-31T23:59:59Z") '
+                     "{ contributionCalendar { weeks { contributionDays { date contributionCount } } } }")
+    return "{ viewer { " + " ".join(parts) + " } }"
+
+
+def repos_query(repos):
+    parts = []
+    for i, r in enumerate(repos):
+        owner, name = r.split("/")
+        parts.append(f'r{i}: repository(owner: "{owner}", name: "{name}") {{ nameWithOwner url '
+                     "defaultBranchRef { target { ... on Commit { statusCheckRollup { state } } } } }")
+    return "{ " + " ".join(parts) + " }"
+
+
+def notification_url(n):
+    """API subject url -> web url (pulls/5 -> pull/5)."""
+    api = str((n.get("subject") or {}).get("url") or "")
+    m = re.match(r"^https://api\.github\.com/repos/([^/]+/[^/]+)/(pulls|issues)/(\d+)$", api)
+    if not m:
+        return safe_url(((n.get("repository") or {}).get("html_url"))), 0
+    kind = "pull" if m.group(2) == "pulls" else "issues"
+    return safe_url(f"{GH_URL}{m.group(1)}/{kind}/{m.group(3)}"), int(m.group(3))
+
+
+def stats(days, today):
+    """days: dict date-str -> count. Returns the dense series plus streaks."""
+    if not days:
+        return {"start": today.isoformat(), "counts": [], "today": 0, "streak": 0, "best": 0,
+                "week": 0, "total": 0, "years": {}, "levels": [1, 2, 3]}
+    start = min(dt.date.fromisoformat(d) for d in days)
+    n = (today - start).days + 1
+    counts = [days.get((start + dt.timedelta(i)).isoformat(), 0) for i in range(max(0, n))]
+    # A streak is still alive until today ends, so a 0 today doesn't break it yet.
+    i, streak = len(counts) - 1, 0
+    if counts and counts[-1] == 0:
+        i -= 1
+    while i >= 0 and counts[i] > 0:
+        streak, i = streak + 1, i - 1
+    best = run = 0
+    for c in counts:
+        run = run + 1 if c else 0
+        best = max(best, run)
+    years = {}
+    for k, c in enumerate(counts):
+        y = str((start + dt.timedelta(k)).year)
+        years[y] = years.get(y, 0) + c
+    nz = sorted(c for c in counts if c)
+    q = lambda p: nz[min(len(nz) - 1, int(len(nz) * p))] if nz else 1
+    return {"start": start.isoformat(), "counts": counts, "today": counts[-1] if counts else 0,
+            "streak": streak, "best": best, "week": sum(counts[-7:]), "total": sum(counts),
+            "years": years, "levels": [q(.25), q(.5), q(.75)]}
+
+
+def fetch():
+    today = dt.date.today()
+    viewer = gql("{ viewer { login createdAt } }")["viewer"]
+    login = viewer["login"]
+    created = viewer["createdAt"][:10]
+    years = list(range(int(viewer["createdAt"][:4]), today.year + 1))[-20:]
+
+    with ThreadPoolExecutor(4) as pool:
+        f_search = pool.submit(gql, "{ " + " ".join([
+            search("mine", "is:open is:pr author:@me archived:false sort:updated"),
+            search("reviews", "is:open is:pr review-requested:@me archived:false sort:updated"),
+            search("issues", "is:open is:issue assignee:@me archived:false sort:updated"),
+        ]) + " }")
+        f_cal = pool.submit(gql, calendar_query(years))
+        f_events = pool.submit(gh, "api", f"users/{login}/events?per_page=100")
+        f_notes = pool.submit(gh, "api", "notifications?per_page=50")
+        found, cal, events, notes = f_search.result(), f_cal.result(), f_events.result(), f_notes.result()
+
+    days = {}
+    for y in years:
+        for w in cal["viewer"][f"y{y}"]["contributionCalendar"]["weeks"]:
+            for d in w["contributionDays"]:
+                if created <= d["date"] <= today.isoformat():
+                    days[d["date"]] = int(d["contributionCount"])
+
+    recent, seen = [], {}
+    for e in events or []:
+        r = safe_repo((e.get("repo") or {}).get("name"))
+        if r and e.get("type") not in SKIP_EVENTS and r not in seen:
+            seen[r] = stamp(e.get("created_at"))
+            recent.append(r)
+        if len(recent) == 5:
+            break
+
+    attention = []
+
+    def item(kind, node, ts=None):
+        repo = safe_repo((node.get("repository") or {}).get("nameWithOwner"))
+        if repo:
+            attention.append({"kind": kind, "repo": repo, "number": int(node.get("number") or 0),
+                              "title": clean(node.get("title")), "url": safe_url(node.get("url")),
+                              "time": ts if ts is not None else stamp(node.get("updatedAt"))})
+
+    mine = [n for n in found["mine"]["nodes"] if n]
+    for n in found["reviews"]["nodes"]:
+        if n:
+            item("review", n)
+    for n in mine:
+        roll = (((n.get("commits") or {}).get("nodes") or [{}])[0].get("commit") or {}).get("statusCheckRollup") or {}
+        if roll.get("state") in ("FAILURE", "ERROR"):
+            item("ci", n)
+        if n.get("reviewDecision") == "CHANGES_REQUESTED":
+            item("changes", n)
+    unread = {}
+    for n in notes or []:
+        reason = n.get("reason")
+        if not n.get("unread") or reason not in ("mention", "team_mention", "comment", "author"):
+            continue
+        url, num = notification_url(n)
+        repo = safe_repo((n.get("repository") or {}).get("full_name"))
+        if not repo:
+            continue
+        unread[repo] = unread.get(repo, 0) + 1
+        attention.append({"kind": "mention" if "mention" in reason else "comment", "repo": repo,
+                          "number": num, "title": clean((n.get("subject") or {}).get("title")),
+                          "url": url, "time": stamp(n.get("updated_at"))})
+    attention.sort(key=lambda a: (PRIORITY[a["kind"]], -a["time"]))
+    attention = attention[:30]
+
+    repo_info = gql(repos_query(recent)) if recent else {}
+    repos = []
+    for i, r in enumerate(recent):
+        info = repo_info.get(f"r{i}") or {}
+        target = ((info.get("defaultBranchRef") or {}).get("target") or {})
+        ci = ((target.get("statusCheckRollup") or {}).get("state") or "").lower()
+        mine_here = [n for n in mine if (n.get("repository") or {}).get("nameWithOwner") == r]
+        kinds = [a for a in attention if a["repo"] == r]
+        repos.append({
+            "name": r,
+            "url": safe_url(info.get("url")) or GH_URL + r,
+            "time": seen[r],
+            "prs": len(mine_here),
+            "issues": sum(1 for n in found["issues"]["nodes"] if n and (n.get("repository") or {}).get("nameWithOwner") == r),
+            "reviews": sum(1 for a in kinds if a["kind"] == "review"),
+            "ciFailing": [a["number"] for a in kinds if a["kind"] == "ci"],
+            "changes": [a["number"] for a in kinds if a["kind"] == "changes"],
+            "comments": unread.get(r, 0),
+            "mainCi": ci if ci in ("success", "failure", "error", "pending") else "",
+        })
+
+    return {"ok": True, "login": login, "fetchedAt": int(dt.datetime.now().timestamp()),
+            "calendar": stats(days, today), "repos": repos, "attention": attention}
+
+
+def local_clone(repo):
+    want = repo.lower()
+    for root in CLONE_ROOTS:
+        root = os.path.expanduser(root)
+        if not os.path.isdir(root):
+            continue
+        for base, dirs, _ in os.walk(root):
+            depth = base[len(root):].count(os.sep)
+            if ".git" in dirs:
+                cfg = os.path.join(base, ".git", "config")
+                try:
+                    text = open(cfg, encoding="utf-8", errors="replace").read().lower()
+                except OSError:
+                    text = ""
+                if re.search(r"url\s*=\s*\S*github\.com[:/]" + re.escape(want) + r"(\.git)?\s*$", text, re.M):
+                    return base
+            dirs[:] = [d for d in dirs if not d.startswith(".") and d != "node_modules"] if depth < 2 else []
+    return None
+
+
+def notify(title, body):
+    subprocess.run(["omarchy-notification-send", title, body], check=False)
+
+
+def open_t3(repo):
+    if not REPO_RE.match(repo):
+        sys.exit("bad repo name")
+    path = local_clone(repo)
+    if not path:
+        name = repo.split("/")[1]
+        path = os.path.expanduser(f"~/Work/{name}")
+        if os.path.exists(path):
+            path = os.path.expanduser(f"~/Work/{repo.replace('/', '-')}")
+        notify("GitHub Pulse", f"Cloning {repo} into {path}")
+        if subprocess.run(["gh", "repo", "clone", repo, path]).returncode != 0:
+            notify("GitHub Pulse", f"Could not clone {repo}")
+            sys.exit(1)
+    subprocess.run(["t3", "project", "add", path], capture_output=True)
+    subprocess.run(["t3", "app", path])
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "fetch"
+    if cmd == "fetch":
+        try:
+            print(json.dumps(fetch(), separators=(",", ":")))
+        except Exception as e:  # the widget shows this instead of stale silence
+            print(json.dumps({"ok": False, "error": clean(e, 200)}))
+    elif cmd == "open-t3" and len(sys.argv) == 3:
+        open_t3(sys.argv[2])
+    else:
+        sys.exit(__doc__)
